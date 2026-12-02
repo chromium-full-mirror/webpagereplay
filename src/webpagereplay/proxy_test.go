@@ -5,6 +5,8 @@
 package webpagereplay
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -17,6 +19,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/iotest"
 )
 
 var (
@@ -306,5 +309,98 @@ func TestProcessRequestURLParams(t *testing.T) {
 		if err := validate(test[0], test[1], test[2]); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+type stubRoundTripper struct {
+	response *http.Response
+	err      error
+}
+
+func (rt stubRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return rt.response, rt.err
+}
+
+func newTestRecordingProxy(t *testing.T, origin stubRoundTripper) *recordingProxy {
+	t.Helper()
+	archive, err := OpenWritableArchive(filepath.Join(t.TempDir(), "record.wprgo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := archive.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	tr := &http.Transport{}
+	tr.RegisterProtocol("test", origin)
+	return &recordingProxy{tr: tr, a: archive, scheme: "test"}
+}
+
+func TestRecordingProxyCancellation(t *testing.T) {
+	disconnected := errors.New("connection closed")
+	partialResponse := func(readErr error) *http.Response {
+		resp := newResponse("partial")
+		resp.Body = io.NopCloser(io.MultiReader(resp.Body, iotest.ErrReader(readErr)))
+		return resp
+	}
+	for _, tc := range []struct {
+		name          string
+		requestBody   io.Reader
+		origin        stubRoundTripper
+		cancelContext bool
+	}{
+		{name: "reading request", requestBody: iotest.ErrReader(context.Canceled)},
+		{name: "waiting for response", origin: stubRoundTripper{err: fmt.Errorf("transport: %w", context.Canceled)}},
+		{name: "client disconnected", cancelContext: true, origin: stubRoundTripper{err: disconnected}},
+		{name: "reading response", origin: stubRoundTripper{response: partialResponse(context.Canceled)}},
+		{name: "client disconnected while reading response", cancelContext: true,
+			origin: stubRoundTripper{response: partialResponse(disconnected)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proxy := newTestRecordingProxy(t, tc.origin)
+			req := httptest.NewRequest(http.MethodPost, "test://example.org/", tc.requestBody)
+			if tc.cancelContext {
+				ctx, cancel := context.WithCancel(req.Context())
+				cancel()
+				req = req.WithContext(ctx)
+			}
+			defer func() {
+				if got := recover(); got != http.ErrAbortHandler {
+					t.Errorf("panic = %v, want http.ErrAbortHandler", got)
+				}
+				if len(proxy.a.Requests) != 0 {
+					t.Error("recorded a canceled request")
+				}
+			}()
+			proxy.ServeHTTP(httptest.NewRecorder(), req)
+		})
+	}
+}
+
+func TestRecordingProxyRecordsErrors(t *testing.T) {
+	serverError := newResponse("origin error")
+	serverError.StatusCode = http.StatusInternalServerError
+	for name, origin := range map[string]stubRoundTripper{
+		"origin error":    {response: serverError},
+		"transport error": {err: errors.New("connection closed")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			proxy := newTestRecordingProxy(t, origin)
+			req := httptest.NewRequest(http.MethodGet, "test://example.org/", nil)
+			w := httptest.NewRecorder()
+			proxy.ServeHTTP(w, req)
+			if w.Code != http.StatusInternalServerError {
+				t.Errorf("served status = %d, want 500", w.Code)
+			}
+			_, resp, err := proxy.a.FindRequest(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusInternalServerError {
+				t.Errorf("archived status = %d, want 500", resp.StatusCode)
+			}
+		})
 	}
 }

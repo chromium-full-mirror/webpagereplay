@@ -6,7 +6,9 @@ package webpagereplay
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"io/ioutil"
@@ -243,6 +245,7 @@ func (proxy *recordingProxy) ServeHTTP(w http.ResponseWriter, req *http.Request)
 		var err error
 		requestBody, err = ioutil.ReadAll(req.Body)
 		if err != nil {
+			abortIfCanceledRecording(req, err, logger)
 			logger.Error("read request body failed", "error", err)
 			w.WriteHeader(errStatus)
 			return
@@ -251,9 +254,10 @@ func (proxy *recordingProxy) ServeHTTP(w http.ResponseWriter, req *http.Request)
 	}
 
 	// Make the external request.
-	// If RoundTrip fails, convert the response to a 500.
+	// Convert transport errors to a 500 unless the client canceled the request.
 	resp, err := proxy.tr.RoundTrip(req)
 	if err != nil {
+		abortIfCanceledRecording(req, err, logger)
 		logger.Error("RoundTrip failed", "error", err)
 		resp = &http.Response{
 			Status:     http.StatusText(errStatus),
@@ -267,10 +271,11 @@ func (proxy *recordingProxy) ServeHTTP(w http.ResponseWriter, req *http.Request)
 
 	// Copy the entire response body.
 	responseBody, err := ioutil.ReadAll(resp.Body)
+	resp.Body.Close()
 	if err != nil {
+		abortIfCanceledRecording(req, err, logger)
 		logger.Warn("Origin response truncated", "error", err)
 	}
-	resp.Body.Close()
 
 	// Restore req body (which was consumed by RoundTrip) and record original response without transformation.
 	resp.Body = ioutil.NopCloser(bytes.NewReader(responseBody))
@@ -307,5 +312,14 @@ func (proxy *recordingProxy) ServeHTTP(w http.ResponseWriter, req *http.Request)
 	if n, err := io.Copy(w, bytes.NewReader(responseBodyAfterTransform)); err != nil {
 		logger.Warn("Client response truncated", "written", n, "total",
 			len(responseBodyAfterTransform), "error", err)
+	}
+}
+
+// A canceled client request has no HTTP response to preserve. Abort the handler
+// before recording instead of turning cancellation into a synthetic HTTP 500.
+func abortIfCanceledRecording(req *http.Request, err error, logger Logger) {
+	if errors.Is(err, context.Canceled) || req.Context().Err() == context.Canceled {
+		logger.Info("Client canceled request; skipping recording", "error", err)
+		panic(http.ErrAbortHandler)
 	}
 }
