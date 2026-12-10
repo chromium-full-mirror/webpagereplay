@@ -53,7 +53,12 @@ const longUsage = `
 
 type CertConfig struct {
 	// Flags common to all commands.
-	certFile, keyFile, certType string
+	certFile string
+}
+
+type CertAndKeyConfig struct {
+	CertConfig
+	keyFile string
 }
 
 type CommonConfig struct {
@@ -65,7 +70,7 @@ type CommonConfig struct {
 	httpPort, httpsPort, httpSecureProxyPort int
 	logLevel                                 string
 	relativeTimestamps                       bool
-	certConfig                               CertConfig
+	certConfig                               CertAndKeyConfig
 	injectScripts                            string
 	paramToIgnoreInURLPath                   string
 	noArchiveCertificates                    bool
@@ -110,16 +115,21 @@ func (certCfg *CertConfig) Flags() []cli.Flag {
 		&cli.StringFlag{
 			Name:        "https-cert-file",
 			Value:       "",
-			Usage:       "File containing 1 or more comma separated PEM-encoded X509 certificates to use with SSL.",
+			Usage:       "Comma-separated list of files containing PEM-encoded X509 certificates to use with SSL.",
 			Destination: &certCfg.certFile,
 		},
+	}
+}
+
+func (certCfg *CertAndKeyConfig) Flags() []cli.Flag {
+	return append(certCfg.CertConfig.Flags(),
 		&cli.StringFlag{
 			Name:        "https-key-file",
 			Value:       "",
-			Usage:       "File containing 1 or more comma separated PEM-encoded private keys to use with SSL.",
+			Usage:       "Comma-separated list of files containing PEM-encoded private keys to use with SSL.",
 			Destination: &certCfg.keyFile,
 		},
-	}
+	)
 }
 
 func (common *CommonConfig) Flags() []cli.Flag {
@@ -230,6 +240,23 @@ func isSet(c *cli.Context, name string) bool {
 }
 
 func (certCfg *CertConfig) CheckArgs(c *cli.Context) error {
+	if certCfg.certFile == "" {
+		certCfg.certFile = "wpr_cert.pem,ecdsa_cert.pem"
+	}
+	return nil
+}
+
+func (certCfg *CertConfig) certFiles() []string {
+	var files []string
+	for _, raw := range strings.Split(certCfg.certFile, ",") {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			files = append(files, trimmed)
+		}
+	}
+	return files
+}
+
+func (certCfg *CertAndKeyConfig) CheckArgs(c *cli.Context) error {
 	if certCfg.certFile == "" && certCfg.keyFile == "" {
 		certCfg.certFile = "wpr_cert.pem,ecdsa_cert.pem"
 		certCfg.keyFile = "wpr_key.pem,ecdsa_key.pem"
@@ -816,8 +843,7 @@ func (r *ReplayCommand) Run(c *cli.Context) error {
 }
 
 func (r *RootCACommand) Install(c *cli.Context) error {
-	if err := r.installer.InstallRoot(
-		r.certConfig.certFile, r.certConfig.keyFile); err != nil {
+	if err := r.installer.InstallRoot(r.certConfig.certFiles()); err != nil {
 		Log().Error("Install root failed", "error", err)
 		os.Exit(1)
 	}
@@ -825,7 +851,10 @@ func (r *RootCACommand) Install(c *cli.Context) error {
 }
 
 func (r *RootCACommand) Remove(c *cli.Context) error {
-	r.installer.RemoveRoot()
+	if err := r.installer.RemoveRoot(r.certConfig.certFiles()); err != nil {
+		Log().Error("Remove root failed", "error", err)
+		os.Exit(1)
+	}
 	return nil
 }
 

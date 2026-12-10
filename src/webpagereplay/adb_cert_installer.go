@@ -6,119 +6,232 @@ package webpagereplay
 
 import (
 	"bytes"
+	"crypto/md5"
+	"crypto/x509"
+	"encoding/binary"
+	"encoding/pem"
 	"fmt"
-	"io/ioutil"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
-)
-
-var (
-	// A temporary directory created to install a test root CA. This is used as a
-	// substititue for android system directory for root CA certs in bind mount.
-	androidTempCertDir = "/data/cacerts"
-
-	// Android system directory for root CA certs.
-	androidSystemCertDir = "/system/etc/security/cacerts"
 )
 
 type Installer struct {
 	AndroidDeviceId    string
 	AdbBinaryPath      string
 	CertUtilBinaryPath string
+
+	// runAdb overrides adb invocation in unit tests. Args exclude the adb binary.
+	runAdb func(args ...string) (string, error)
 }
 
-// Runs the adb command.
-func (i *Installer) adb(args ...string) error {
-	newArgs := append([]string{"-s", i.AndroidDeviceId}, args...)
-	cmd := exec.Command(i.AdbBinaryPath, newArgs...)
-	fmt.Println(cmd.Args)
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	if err := cmd.Run(); err != nil {
-		return err
+type parsedCert struct {
+	fileName string
+	derBytes []byte
+	pemBytes []byte
+}
+
+func (i *Installer) adbOutput(args ...string) (string, error) {
+	newArgs := args
+	if i.AndroidDeviceId != "" {
+		newArgs = append([]string{"-s", i.AndroidDeviceId}, args...)
 	}
-	fmt.Print(out.String())
+	if i.runAdb != nil {
+		return i.runAdb(newArgs...)
+	}
+	adbBin := i.AdbBinaryPath
+	if adbBin == "" {
+		adbBin = "adb"
+	}
+	cmd := exec.Command(adbBin, newArgs...)
+	Log().Debug("Running adb command", "args", cmd.Args)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		detail := strings.TrimSpace(stderr.String())
+		if detail == "" {
+			detail = strings.TrimSpace(stdout.String())
+		}
+		if detail != "" {
+			return stdout.String(), fmt.Errorf("adb %v failed: %w: %s", newArgs, err, detail)
+		}
+		return stdout.String(), fmt.Errorf("adb %v failed: %w", newArgs, err)
+	}
+	return stdout.String(), nil
+}
+
+func (i *Installer) adb(args ...string) error {
+	_, err := i.adbOutput(args...)
+	return err
+}
+
+func (i *Installer) adbShellOutput(args ...string) (string, error) {
+	shellArgs := append([]string{"shell"}, args...)
+	return i.adbOutput(shellArgs...)
+}
+
+func (i *Installer) adbShell(args ...string) error {
+	_, err := i.adbShellOutput(args...)
+	return err
+}
+
+func (i *Installer) ensureAdbRoot() error {
+	out, err := i.adbShellOutput("id", "-u")
+	if err != nil {
+		return fmt.Errorf("failed to check adb root status: %w", err)
+	}
+	uid := strings.TrimSpace(out)
+	if uid != "0" {
+		return fmt.Errorf(
+			"installing/removing a root CA on Android requires root privileges (uid=%q); "+
+				"run `adb root` on a userdebug/eng build first",
+			uid,
+		)
+	}
 	return nil
 }
 
-// Runs the adb shell command.
-func (i *Installer) adbShell(args ...string) error {
-	shellArgs := append([]string{"shell"}, args...)
-	return i.adb(shellArgs...)
+// androidUserCertDir returns the Android User CA store directory for the
+// foreground user (read by Conscrypt's TrustedCertificateStore; Chrome trusts
+// user-installed CAs here on Android 14+ and entries persist across reboots).
+func (i *Installer) androidUserCertDir() string {
+	userID := "0"
+	if out, err := i.adbShellOutput("am", "get-current-user"); err == nil {
+		if n, parseErr := strconv.Atoi(strings.TrimSpace(out)); parseErr == nil && n >= 0 {
+			userID = strconv.Itoa(n)
+		}
+	}
+	return fmt.Sprintf("/data/misc/user/%s/cacerts-added", userID)
 }
 
-// The issuer hash is used as filename for the installed cert.
-func getIssuerHashFileName(certPath string) (string, error) {
-	cmd := exec.Command("openssl", "x509", "-in", certPath, "-issuer_hash_old", "-noout")
-	var out bytes.Buffer
-	var stderr bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &stderr
-	err := cmd.Run()
+// loadCert reads a PEM certificate and returns its Android Conscrypt filename
+// (<subject_hash_old>.0) along with DER and canonical PEM bytes.
+//
+// OpenSSL's -subject_hash_old is the little-endian uint32 of the first 4 bytes
+// of MD5(DER(subject)).
+func loadCert(certPath string) (parsedCert, error) {
+	data, err := os.ReadFile(certPath)
 	if err != nil {
-		return "", fmt.Errorf("%v : %s", err, stderr.String())
+		return parsedCert{}, fmt.Errorf("failed to read cert %q: %w", certPath, err)
 	}
-	fmt.Print(out.String())
-	return strings.Trim(out.String(), "\r\n") + ".0", nil
+	var certBlock *pem.Block
+	for rest := data; len(rest) > 0; {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if block.Type == "CERTIFICATE" {
+			certBlock = block
+			break
+		}
+	}
+	if certBlock == nil {
+		return parsedCert{}, fmt.Errorf("no PEM CERTIFICATE block found in %q", certPath)
+	}
+	cert, err := x509.ParseCertificate(certBlock.Bytes)
+	if err != nil {
+		return parsedCert{}, fmt.Errorf("failed to parse X.509 cert %q: %w", certPath, err)
+	}
+	sum := md5.Sum(cert.RawSubject)
+	hash := binary.LittleEndian.Uint32(sum[:4])
+	encoded := pem.EncodeToMemory(&pem.Block{
+		Type:  "CERTIFICATE",
+		Bytes: cert.Raw,
+	})
+	return parsedCert{
+		fileName: fmt.Sprintf("%08x.0", hash),
+		derBytes: cert.Raw,
+		pemBytes: encoded,
+	}, nil
 }
 
-// Formats the cert and returns the formatted cert.
-func formatCert(certPath string) (string, error) {
-	cmd := exec.Command("openssl", "x509", "-inform", "PEM", "-text", "-in", certPath)
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	err := cmd.Run()
-	if err != nil {
-		return "", err
+func loadCerts(certFiles []string) ([]parsedCert, error) {
+	if len(certFiles) == 0 {
+		return nil, fmt.Errorf("no certificate files specified")
 	}
-	output := out.String()
-	index := strings.Index(output, "-----BEGIN CERTIFICATE")
-	return strings.Join([]string{output[index:], output[:index]}, ""), nil
+	certs := make([]parsedCert, 0, len(certFiles))
+	for _, p := range certFiles {
+		c, err := loadCert(p)
+		if err != nil {
+			return nil, err
+		}
+		certs = append(certs, c)
+	}
+	return certs, nil
 }
 
-func (i *Installer) AdbInstallRoot(certPath string) error {
-	var err error
-	issuerHashFileName, err := getIssuerHashFileName(certPath)
+// AdbInstallRoot installs PEM CA certificates into the Android User CA store
+// so Chrome trusts them across reboots on Android 14+. Requires adbd to be
+// running as root.
+func (i *Installer) AdbInstallRoot(certFiles []string) error {
+	certs, err := loadCerts(certFiles)
 	if err != nil {
-		return fmt.Errorf("cannot create issuer hash: %v", err)
+		return err
 	}
-	newCert, err := formatCert(certPath)
-	if err != nil {
-		return fmt.Errorf("cannot format cert: %v", err)
+	if err := i.ensureAdbRoot(); err != nil {
+		return err
 	}
-	tmpdir, err := ioutil.TempDir("", "adb_install_root")
+	certDir := i.androidUserCertDir()
+	if err := i.adbShell("mkdir", "-p", certDir); err != nil {
+		return err
+	}
+	if err := i.adbShell("chown", "system:system", certDir); err != nil {
+		return err
+	}
+	if err := i.adbShell("chmod", "755", certDir); err != nil {
+		return err
+	}
+
+	tmpdir, err := os.MkdirTemp("", "adb_install_root")
 	if err != nil {
-		return fmt.Errorf("cannot make tempdir: %v", err)
+		return fmt.Errorf("cannot make tempdir: %w", err)
 	}
 	defer os.RemoveAll(tmpdir)
-	newCertFilePath := filepath.Join(tmpdir, issuerHashFileName)
-	if err = ioutil.WriteFile(newCertFilePath, []byte(newCert), 0666); err != nil {
-		return fmt.Errorf("failed to write to temp file %v", err)
+
+	for _, c := range certs {
+		localPath := filepath.Join(tmpdir, c.fileName)
+		if err := os.WriteFile(localPath, c.pemBytes, 0600); err != nil {
+			return fmt.Errorf("failed to write temp cert %q: %w", localPath, err)
+		}
+		remotePath := path.Join(certDir, c.fileName)
+		if err := i.adb("push", localPath, remotePath); err != nil {
+			return err
+		}
+		if err := i.adbShell("chown", "system:system", remotePath); err != nil {
+			return err
+		}
+		if err := i.adbShell("chmod", "644", remotePath); err != nil {
+			return err
+		}
 	}
-	if err = i.adbShell("mkdir", androidTempCertDir); err != nil {
-		return err
-	}
-	if err = i.adbShell("cp", androidSystemCertDir+"/*", androidTempCertDir); err != nil {
-		return err
-	}
-	if err = i.adbShell("mount", "-o", "bind", androidTempCertDir, androidSystemCertDir); err != nil {
-		return err
-	}
-	if err = i.adb("push", newCertFilePath, androidSystemCertDir); err != nil {
+
+	if err := i.adbShell("restorecon", "-R", certDir); err != nil {
 		return err
 	}
 	return nil
 }
 
-func (i *Installer) AdbUninstallRoot() error {
-	var err error
-	if err = i.adbShell("umount", androidSystemCertDir); err != nil {
+// AdbUninstallRoot removes PEM CA certificates from the Android User CA store.
+// Requires adbd to be running as root.
+func (i *Installer) AdbUninstallRoot(certFiles []string) error {
+	certs, err := loadCerts(certFiles)
+	if err != nil {
 		return err
 	}
-	if err = i.adbShell("rm", "-r", androidTempCertDir); err != nil {
+	if err := i.ensureAdbRoot(); err != nil {
 		return err
+	}
+	certDir := i.androidUserCertDir()
+	for _, c := range certs {
+		remotePath := path.Join(certDir, c.fileName)
+		if err := i.adbShell("rm", "-f", remotePath); err != nil {
+			return err
+		}
 	}
 	return nil
 }
